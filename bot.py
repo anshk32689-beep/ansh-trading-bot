@@ -1,26 +1,54 @@
+import html
 import io
 import json
 import os
-import matplotlib.pyplot as plt
+import re
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+import matplotlib
+matplotlib.use("Agg")
 import matplotlib.patches as patches
+import matplotlib.pyplot as plt
 from PIL import Image
 from telegram import Update
-from telegram.ext import Application, MessageHandler, CommandHandler, filters, ContextTypes
+from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 from google import genai
 from google.genai import types
 
-# Tokens Render ke Environment Variables se aayenge (bilkul safe!)
+# Tokens Render ke Environment Variables se aayenge
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 
 client = genai.Client(api_key=GEMINI_API_KEY)
+
+
+# Render Web Service ko active rakhne ke liye chhota HTTP server
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"Ansh TradingView Bot is running!")
+
+    def log_message(self, format, *args):
+        return
+
+
+def run_health_server():
+    port = int(os.environ.get("PORT", 10000))
+    server = HTTPServer(("0.0.0.0", port), HealthHandler)
+    server.serve_forever()
+
 
 def generate_projection_chart(candles):
     fig, ax = plt.subplots(figsize=(8, 4.5), facecolor="#0d1117")
     ax.set_facecolor("#0d1117")
 
     for i, c in enumerate(candles):
-        o, h, l, cl = float(c["open"]), float(c["high"]), float(c["low"]), float(c["close"])
+        o = float(c["open"])
+        h = float(c["high"])
+        l = float(c["low"])
+        cl = float(c["close"])
         color = "#26a69a" if cl >= o else "#ef5350"
         ax.plot([i, i], [l, h], color=color, linewidth=1.8)
         lower = min(o, cl)
@@ -28,7 +56,7 @@ def generate_projection_chart(candles):
         rect = patches.Rectangle((i - 0.3, lower), 0.6, height, facecolor=color, edgecolor=color)
         ax.add_patch(rect)
 
-    labels = [c.get("time", f"+{i+1}m") for i, c in enumerate(candles)]
+    labels = [str(c.get("time", f"+{(i+1)*2}m")) for i, c in enumerate(candles)]
     ax.set_xticks(range(len(candles)))
     ax.set_xticklabels(labels, color="#c9d1d9", fontsize=9)
     ax.tick_params(axis="y", colors="#c9d1d9")
@@ -46,24 +74,26 @@ def generate_projection_chart(candles):
     plt.close(fig)
     return buf
 
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "📊 *Ansh TradingView Bot* mein swagat hai!\n\n"
+        "📊 <b>Ansh TradingView Bot</b> mein swagat hai!\n\n"
         "Kisi bhi trading app ka chart screenshot bhejein. Main aapko bataunga:\n"
         "• Kaun sa Candlestick Pattern ban raha hai\n"
         "• Buy / Sell / Wait guidance\n"
         "• Agle 10 minute ka anumanit chart photo\n\n"
-        "⚠️ _Note: Yeh sirf educational anuman hai, financial advice nahi._",
-        parse_mode="Markdown"
+        "⚠️ <i>Note: Yeh sirf educational anuman hai, financial advice nahi.</i>",
+        parse_mode="HTML"
     )
+
 
 async def analyze_chart(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = await update.message.reply_text("🔍 Chart scan ho raha hai aur 10-min ka projection ban raha hai... thoda rukhein.")
-    
+
     photo = update.message.photo[-1]
     file = await photo.get_file()
     photo_bytes = await file.download_as_bytearray()
-    image = Image.open(io.BytesIO(photo_bytes))
+    image = Image.open(io.BytesIO(photo_bytes)).convert("RGB")
 
     prompt = """
     You are an expert technical analyst for 'Ansh TradingView'. Analyze this trading chart screenshot.
@@ -87,40 +117,56 @@ async def analyze_chart(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     try:
         response = client.models.generate_content(
-            model="gemini-2.5-flash",
+            model="gemini-3.5-flash-lite",
             contents=[prompt, image],
             config=types.GenerateContentConfig(response_mime_type="application/json")
         )
-        data = json.loads(response.text)
-        
+        raw_text = response.text.strip()
+        raw_text = re.sub(r"^```json\s*|\s*```$", "", raw_text, flags=re.IGNORECASE).strip()
+        data = json.loads(raw_text)
+
+        pattern = html.escape(str(data.get("pattern", "N/A")))
+        bullish = html.escape(str(data.get("bullish_prob", 50)))
+        bearish = html.escape(str(data.get("bearish_prob", 50)))
+        action = html.escape(str(data.get("action", "WAIT")))
+        reason = html.escape(str(data.get("reason", "")))
+
         caption = (
-            f"📊 *Ansh TradingView Analysis*\n\n"
-            f"🕯 *Pattern:* {data.get('pattern', 'N/A')}\n"
-            f"📈 *Upar jaane ki ummid:* {data.get('bullish_prob', 50)}%\n"
-            f"📉 *Neeche jaane ki ummid:* {data.get('bearish_prob', 50)}%\n"
-            f"🎯 *Suggestion:* *{data.get('action', 'WAIT')}*\n\n"
-            f"💡 *Guidance:* {data.get('reason', '')}\n\n"
-            f"⚠️ _Yeh AI dwara banaya gaya anumanit chart (educational) hai, live guarantee nahi._"
+            f"📊 <b>Ansh TradingView Analysis</b>\n\n"
+            f"🕯 <b>Pattern:</b> {pattern}\n"
+            f"📈 <b>Upar jaane ki ummid:</b> {bullish}%\n"
+            f"📉 <b>Neeche jaane ki ummid:</b> {bearish}%\n"
+            f"🎯 <b>Suggestion:</b> <b>{action}</b>\n\n"
+            f"💡 <b>Guidance:</b> {reason}\n\n"
+            f"⚠️ <i>Yeh AI dwara banaya gaya anumanit chart (educational) hai, live guarantee nahi.</i>"
         )
 
         candles = data.get("next_10m_candles", [])
         if candles:
             chart_img = generate_projection_chart(candles)
-            await update.message.reply_photo(photo=chart_img, caption=caption, parse_mode="Markdown")
+            await update.message.reply_photo(photo=chart_img, caption=caption, parse_mode="HTML")
         else:
-            await update.message.reply_text(caption, parse_mode="Markdown")
-            
+            await update.message.reply_text(caption, parse_mode="HTML")
+
         await msg.delete()
 
     except Exception as e:
         await msg.edit_text(f"❌ Error aaya: {str(e)}\nKripya ek saaf chart screenshot bhejein.")
 
+
 def main():
+    if not TELEGRAM_TOKEN or not GEMINI_API_KEY:
+        raise ValueError("TELEGRAM_TOKEN ya GEMINI_API_KEY Render Environment Variables mein missing hai!")
+
+    threading.Thread(target=run_health_server, daemon=True).start()
+
     app = Application.builder().token(TELEGRAM_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(MessageHandler(filters.PHOTO, analyze_chart))
     print("Ansh TradingView Bot chal raha hai...")
-    app.run_polling()
+    app.run_polling(drop_pending_updates=True)
+
 
 if __name__ == "__main__":
     main()
+
